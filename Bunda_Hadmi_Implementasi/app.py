@@ -1,4 +1,8 @@
 import os, sqlite3, uuid
+import psycopg2
+from psycopg2.extras import DictCursor
+import requests
+from urllib.parse import quote
 from datetime import datetime, date
 from functools import wraps
 from flask import Flask, render_template, request, redirect, url_for, session, flash, g, jsonify, send_from_directory
@@ -10,8 +14,11 @@ DATABASE = os.path.join(BASE_DIR, "instance", "bunda_hadmi.db")
 os.makedirs(os.path.dirname(DATABASE), exist_ok=True)
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "ganti-secret-key-untuk-produksi")
+app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY") or "local-development-only-change-me"
 app.config["DATABASE"] = DATABASE
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
 PAYMENT_UPLOAD_DIR = os.path.join(BASE_DIR, "instance", "payment_uploads")
 MENU_UPLOAD_DIR = os.path.join(BASE_DIR, "instance", "menu_uploads")
@@ -25,12 +32,93 @@ PAYMENT_IMAGE_TYPES = {
 STATUSES = ["Menunggu Konfirmasi", "Dikonfirmasi", "Diproses", "Siap Diantar", "Dalam Pengantaran", "Selesai", "Ditolak"]
 CANCELLABLE_STATUSES = ["Menunggu Konfirmasi"]
 
+class PostgresDB:
+    """Adapter kecil agar query lama berbentuk qmark (?) tetap kompatibel dengan PostgreSQL."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, sql, params=()):
+        cursor = self.connection.cursor()
+        cursor.execute(sql.replace("?", "%s"), params)
+        return cursor
+
+    def executemany(self, sql, params):
+        cursor = self.connection.cursor()
+        cursor.executemany(sql.replace("?", "%s"), params)
+        return cursor
+
+    def commit(self):
+        self.connection.commit()
+
+    def rollback(self):
+        self.connection.rollback()
+
+    def close(self):
+        self.connection.close()
+
+
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(app.config["DATABASE"])
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        if DATABASE_URL:
+            db_url = DATABASE_URL
+            if "sslmode=" not in db_url:
+                db_url += "&sslmode=require" if "?" in db_url else "?sslmode=require"
+            connection = psycopg2.connect(db_url, cursor_factory=DictCursor, connect_timeout=15)
+            g.db = PostgresDB(connection)
+        else:
+            g.db = sqlite3.connect(app.config["DATABASE"])
+            g.db.row_factory = sqlite3.Row
+            g.db.execute("PRAGMA foreign_keys = ON")
     return g.db
+
+
+def storage_is_configured():
+    return bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+
+
+def storage_headers(content_type=None):
+    headers = {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    return headers
+
+
+def upload_to_storage(bucket, object_path, content, content_type):
+    if not storage_is_configured():
+        raise RuntimeError("Supabase Storage belum dikonfigurasi di environment aplikasi.")
+    encoded_path = quote(object_path, safe="/")
+    response = requests.post(
+        f"{SUPABASE_URL}/storage/v1/object/{bucket}/{encoded_path}",
+        headers={**storage_headers(content_type), "x-upsert": "true"},
+        data=content,
+        timeout=30,
+    )
+    response.raise_for_status()
+
+
+def storage_public_url(bucket, object_path):
+    encoded_path = quote(object_path, safe="/")
+    return f"{SUPABASE_URL}/storage/v1/object/public/{bucket}/{encoded_path}"
+
+
+def storage_signed_url(bucket, object_path, expires_in=90):
+    encoded_path = quote(object_path, safe="/")
+    response = requests.post(
+        f"{SUPABASE_URL}/storage/v1/object/sign/{bucket}/{encoded_path}",
+        headers={**storage_headers("application/json")},
+        json={"expiresIn": expires_in},
+        timeout=20,
+    )
+    response.raise_for_status()
+    signed = response.json().get("signedURL") or response.json().get("signedUrl")
+    if not signed:
+        raise RuntimeError("Supabase tidak mengembalikan signed URL.")
+    if signed.startswith("http://") or signed.startswith("https://"):
+        return signed
+    return SUPABASE_URL + signed
 
 def get_payment_settings():
     return get_db().execute("SELECT * FROM payment_settings WHERE id=1").fetchone()
@@ -43,11 +131,11 @@ def available_payment_methods(settings):
         methods.append("QRIS")
     return methods
 
-def save_payment_image(upload, prefix):
+def _validated_image(upload, label):
     extension = os.path.splitext(secure_filename(upload.filename or ""))[1].lower()
     allowed_mimes = PAYMENT_IMAGE_TYPES.get(extension)
     if not allowed_mimes or upload.mimetype not in allowed_mimes:
-        raise ValueError("Unggah gambar JPG, PNG, atau WebP yang valid.")
+        raise ValueError(f"Unggah {label} berformat JPG, PNG, atau WebP.")
     content = upload.read()
     upload.seek(0)
     valid_signature = (
@@ -57,29 +145,35 @@ def save_payment_image(upload, prefix):
     )
     if not valid_signature:
         raise ValueError("Isi file tidak sesuai dengan format gambar yang dipilih.")
+    return extension, content
+
+
+def save_payment_image(upload, prefix):
+    extension, content = _validated_image(upload, "gambar")
+    filename = f"{uuid.uuid4().hex}{extension}"
+    if storage_is_configured():
+        if prefix == "proof":
+            object_path = f"proofs/{filename}"
+            upload_to_storage("payment-proofs", object_path, content, upload.mimetype)
+            return object_path
+        object_path = f"qris/{filename}"
+        upload_to_storage("menu-images", object_path, content, upload.mimetype)
+        return object_path
     os.makedirs(PAYMENT_UPLOAD_DIR, exist_ok=True)
-    filename = f"{prefix}-{uuid.uuid4().hex}{extension}"
-    upload.save(os.path.join(PAYMENT_UPLOAD_DIR, filename))
-    return filename
+    local_name = f"{prefix}-{filename}"
+    upload.save(os.path.join(PAYMENT_UPLOAD_DIR, local_name))
+    return local_name
 
 def save_menu_image(upload):
-    extension = os.path.splitext(secure_filename(upload.filename or ""))[1].lower()
-    allowed_mimes = PAYMENT_IMAGE_TYPES.get(extension)
-    if not allowed_mimes or upload.mimetype not in allowed_mimes:
-        raise ValueError("Unggah foto menu berformat JPG, PNG, atau WebP.")
-    content = upload.read()
-    upload.seek(0)
-    valid_signature = (
-        (extension in (".jpg", ".jpeg") and content.startswith(b"\xff\xd8\xff"))
-        or (extension == ".png" and content.startswith(b"\x89PNG\r\n\x1a\n"))
-        or (extension == ".webp" and content.startswith(b"RIFF") and content[8:12] == b"WEBP")
-    )
-    if not valid_signature:
-        raise ValueError("Isi file tidak sesuai dengan format gambar yang dipilih.")
+    extension, content = _validated_image(upload, "foto menu")
+    filename = f"{uuid.uuid4().hex}{extension}"
+    if storage_is_configured():
+        object_path = f"menu/{filename}"
+        upload_to_storage("menu-images", object_path, content, upload.mimetype)
+        return storage_public_url("menu-images", object_path)
     os.makedirs(MENU_UPLOAD_DIR, exist_ok=True)
-    filename = f"menu-{uuid.uuid4().hex}{extension}"
-    upload.save(os.path.join(MENU_UPLOAD_DIR, filename))
-    return filename
+    upload.save(os.path.join(MENU_UPLOAD_DIR, f"menu-{filename}"))
+    return "/menu-uploads/" + f"menu-{filename}"
 
 @app.teardown_appcontext
 def close_db(_error=None):
@@ -171,6 +265,44 @@ def init_db():
         ])
     db.commit()
     db.close()
+
+
+def init_postgres_db():
+    """Validasi skema Supabase dan buat akun admin awal dari environment variables."""
+    if not DATABASE_URL:
+        return
+    db_url = DATABASE_URL
+    if "sslmode=" not in db_url:
+        db_url += "&sslmode=require" if "?" in db_url else "?sslmode=require"
+    connection = psycopg2.connect(db_url, cursor_factory=DictCursor, connect_timeout=20)
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM payment_settings WHERE id=1")
+        if not cursor.fetchone():
+            cursor.execute("INSERT INTO payment_settings(id) VALUES(1) ON CONFLICT (id) DO NOTHING")
+        cursor.execute("INSERT INTO categories(name) VALUES(%s) ON CONFLICT (name) DO NOTHING", ("Paket Nasi",))
+        cursor.execute("INSERT INTO categories(name) VALUES(%s) ON CONFLICT (name) DO NOTHING", ("Lauk & Sayur",))
+        cursor.execute("INSERT INTO categories(name) VALUES(%s) ON CONFLICT (name) DO NOTHING", ("Snack Box",))
+        cursor.execute("INSERT INTO categories(name) VALUES(%s) ON CONFLICT (name) DO NOTHING", ("Minuman",))
+        admin_username = os.environ.get("ADMIN_USERNAME", "").strip()
+        admin_password = os.environ.get("ADMIN_PASSWORD", "")
+        if admin_username and admin_password:
+            cursor.execute("SELECT id FROM admins WHERE username=%s", (admin_username,))
+            if not cursor.fetchone():
+                cursor.execute(
+                    "INSERT INTO admins(username,password,role) VALUES(%s,%s,%s)",
+                    (admin_username, generate_password_hash(admin_password), "super_admin"),
+                )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def initialize_database():
+    if DATABASE_URL:
+        init_postgres_db()
+    else:
+        init_db()
 
 @app.template_filter("rupiah")
 def rupiah(value):
@@ -361,11 +493,14 @@ def checkout():
             return redirect(url_for("cart"))
         code = "BH" + datetime.now().strftime("%y%m%d%H%M%S") + str(os.urandom(2).hex()).upper()
         now = datetime.now().isoformat(timespec="minutes")
-        cur = db.execute("""INSERT INTO orders(code,customer_name,phone,address,delivery_date,notes,subtotal,total,
-          status,payment_method,payment_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-          (code,name,phone,address,delivery_date,notes,subtotal,subtotal,"Menunggu Konfirmasi",payment_method,
-           "Belum dibayar",now))
-        order_id = cur.lastrowid
+        insert_order_sql = """INSERT INTO orders(code,customer_name,phone,address,delivery_date,notes,subtotal,total,
+          status,payment_method,payment_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"""
+        order_params = (code,name,phone,address,delivery_date,notes,subtotal,subtotal,"Menunggu Konfirmasi",payment_method,
+                        "Belum dibayar",now)
+        if DATABASE_URL:
+            order_id = db.execute(insert_order_sql + " RETURNING id", order_params).fetchone()["id"]
+        else:
+            order_id = db.execute(insert_order_sql, order_params).lastrowid
         for x in cart_data.values():
             db.execute("""INSERT INTO order_items(order_id,menu_id,menu_name,quantity,unit_price,customization,line_total)
               VALUES(?,?,?,?,?,?,?)""", (order_id,x["menu_id"],x["name"],x["quantity"],x["price"],
@@ -447,11 +582,13 @@ def submit_payment_proof(code):
                            cancellable_statuses=CANCELLABLE_STATUSES,
                            payment_settings=get_payment_settings())
 
-@app.get("/pembayaran/qris/<filename>")
+@app.get("/pembayaran/qris/<path:filename>")
 def payment_qris_image(filename):
     settings = get_payment_settings()
     if filename != settings["qris_image"]:
         return "", 404
+    if storage_is_configured():
+        return redirect(storage_public_url("menu-images", filename))
     return send_from_directory(PAYMENT_UPLOAD_DIR, filename)
 
 @app.post("/pesanan/batal/<code>")
@@ -522,7 +659,7 @@ def admin_logout():
 def admin_dashboard():
     db = get_db()
     stats = {
-      "today": db.execute("SELECT COUNT(*) FROM orders WHERE date(created_at)=date('now','localtime')").fetchone()[0],
+      "today": db.execute("SELECT COUNT(*) FROM orders WHERE substring(created_at from 1 for 10) = CURRENT_DATE::text").fetchone()[0],
       "pending": db.execute("SELECT COUNT(*) FROM orders WHERE status='Menunggu Konfirmasi'").fetchone()[0],
       "processing": db.execute("SELECT COUNT(*) FROM orders WHERE status IN ('Dikonfirmasi','Diproses','Siap Diantar','Dalam Pengantaran')").fetchone()[0],
     }
@@ -550,7 +687,7 @@ def admin_menu():
         else:
             try:
                 if upload and upload.filename:
-                    image = "/menu-uploads/" + save_menu_image(upload)
+                    image = save_menu_image(upload)
             except ValueError as error:
                 flash(str(error), "danger")
                 return redirect(url_for("admin_menu", edit=menu_id) if menu_id else url_for("admin_menu"))
@@ -601,7 +738,7 @@ def admin_payment_settings():
         return redirect(url_for("admin_payment_settings"))
     return render_template("admin/payment_settings.html", settings=settings)
 
-@app.get("/admin/bukti-pembayaran/<filename>")
+@app.get("/admin/bukti-pembayaran/<path:filename>")
 @admin_required
 def admin_payment_proof(filename):
     proof = get_db().execute(
@@ -609,6 +746,12 @@ def admin_payment_proof(filename):
     ).fetchone()
     if not proof:
         return "", 404
+    if storage_is_configured():
+        try:
+            return redirect(storage_signed_url("payment-proofs", filename, 90))
+        except requests.RequestException:
+            app.logger.exception("Gagal membuat signed URL bukti pembayaran")
+            return "Bukti pembayaran sementara tidak dapat dibuka.", 502
     return send_from_directory(PAYMENT_UPLOAD_DIR, filename)
 
 @app.route("/admin/pesanan")
@@ -671,7 +814,7 @@ def admin_cancel_order(order_id):
 def admin_reports():
     db=get_db()
     month=request.args.get("month",datetime.now().strftime("%Y-%m"))
-    orders=db.execute("SELECT * FROM orders WHERE substr(created_at,1,7)=? ORDER BY id DESC",(month,)).fetchall()
+    orders=db.execute("SELECT * FROM orders WHERE substring(created_at from 1 for 7)=? ORDER BY id DESC",(month,)).fetchall()
     revenue=sum(o["total"] for o in orders if o["status"]=="Selesai")
     completed=sum(1 for o in orders if o["status"]=="Selesai")
     return render_template("admin/reports.html",orders=orders,month=month,revenue=revenue,completed=completed)
@@ -722,7 +865,8 @@ def admin_accounts():
                            (username, generate_password_hash(password), "admin"))
                 db.commit()
                 flash("Akun Admin berhasil dibuat.", "success")
-            except sqlite3.IntegrityError:
+            except (sqlite3.IntegrityError, psycopg2.IntegrityError):
+                db.rollback()
                 flash("Username sudah digunakan. Pilih username lain.", "danger")
         return redirect(url_for("admin_accounts"))
     accounts = db.execute("SELECT id,username,role FROM admins ORDER BY id").fetchall()
@@ -746,6 +890,15 @@ def delete_admin_account(admin_id):
         flash("Akun Admin berhasil dihapus.", "success")
     return redirect(url_for("admin_accounts"))
 
+@app.get("/healthz")
+def health_check():
+    try:
+        get_db().execute("SELECT 1").fetchone()
+        return jsonify(status="ok"), 200
+    except Exception:
+        app.logger.exception("Health check database failed")
+        return jsonify(status="error"), 503
+
 @app.errorhandler(404)
 def not_found(_):
     return render_template("404.html"), 404
@@ -754,6 +907,10 @@ def not_found(_):
 def upload_too_large(_):
     return "Ukuran file terlalu besar. Batas unggahan adalah 5 MB.", 413
 
+if DATABASE_URL:
+    initialize_database()
+
 if __name__ == "__main__":
-    init_db()
+    if not DATABASE_URL:
+        initialize_database()
     app.run(debug=True, host="127.0.0.1", port=5000)
