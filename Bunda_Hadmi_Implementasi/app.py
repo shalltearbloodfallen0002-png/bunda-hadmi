@@ -14,6 +14,7 @@ app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "ganti-secret-key-untuk-
 app.config["DATABASE"] = DATABASE
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
 PAYMENT_UPLOAD_DIR = os.path.join(BASE_DIR, "instance", "payment_uploads")
+MENU_UPLOAD_DIR = os.path.join(BASE_DIR, "instance", "menu_uploads")
 PAYMENT_IMAGE_TYPES = {
     ".jpg": ("image/jpeg",),
     ".jpeg": ("image/jpeg",),
@@ -59,6 +60,25 @@ def save_payment_image(upload, prefix):
     os.makedirs(PAYMENT_UPLOAD_DIR, exist_ok=True)
     filename = f"{prefix}-{uuid.uuid4().hex}{extension}"
     upload.save(os.path.join(PAYMENT_UPLOAD_DIR, filename))
+    return filename
+
+def save_menu_image(upload):
+    extension = os.path.splitext(secure_filename(upload.filename or ""))[1].lower()
+    allowed_mimes = PAYMENT_IMAGE_TYPES.get(extension)
+    if not allowed_mimes or upload.mimetype not in allowed_mimes:
+        raise ValueError("Unggah foto menu berformat JPG, PNG, atau WebP.")
+    content = upload.read()
+    upload.seek(0)
+    valid_signature = (
+        (extension in (".jpg", ".jpeg") and content.startswith(b"\xff\xd8\xff"))
+        or (extension == ".png" and content.startswith(b"\x89PNG\r\n\x1a\n"))
+        or (extension == ".webp" and content.startswith(b"RIFF") and content[8:12] == b"WEBP")
+    )
+    if not valid_signature:
+        raise ValueError("Isi file tidak sesuai dengan format gambar yang dipilih.")
+    os.makedirs(MENU_UPLOAD_DIR, exist_ok=True)
+    filename = f"menu-{uuid.uuid4().hex}{extension}"
+    upload.save(os.path.join(MENU_UPLOAD_DIR, filename))
     return filename
 
 @app.teardown_appcontext
@@ -159,7 +179,7 @@ def rupiah(value):
 @app.template_filter("menu_photo")
 def menu_photo(item):
     image = item["image"] if "image" in item.keys() else ""
-    if image and (image.startswith("https://") or image.startswith("/static/")):
+    if image and (image.startswith("https://") or image.startswith("/static/") or image.startswith("/menu-uploads/")):
         return image
 
     name = (item["name"] or "").lower()
@@ -206,7 +226,7 @@ def index():
     selected = request.args.get("category", type=int)
     q = request.args.get("q", "").strip()
     sql = """SELECT menu.*, categories.name AS category_name FROM menu
-             LEFT JOIN categories ON categories.id=menu.category_id WHERE menu.available=1"""
+             LEFT JOIN categories ON categories.id=menu.category_id WHERE 1=1"""
     params = []
     if selected:
         sql += " AND category_id=?"; params.append(selected)
@@ -219,23 +239,27 @@ def index():
 @app.route("/menu/<int:menu_id>")
 def menu_detail(menu_id):
     item = get_db().execute("""SELECT menu.*, categories.name AS category_name FROM menu
-      LEFT JOIN categories ON categories.id=menu.category_id WHERE menu.id=? AND available=1""", (menu_id,)).fetchone()
+      LEFT JOIN categories ON categories.id=menu.category_id WHERE menu.id=?""", (menu_id,)).fetchone()
     if not item:
         flash("Menu tidak ditemukan atau sedang tidak tersedia.", "warning")
         return redirect(url_for("index"))
     return render_template("menu_detail.html", item=item)
+
+@app.get("/menu-uploads/<filename>")
+def menu_uploaded_image(filename):
+    return send_from_directory(MENU_UPLOAD_DIR, filename)
 
 @app.post("/cart/add/<int:menu_id>")
 def add_to_cart(menu_id):
     item = get_db().execute("SELECT * FROM menu WHERE id=? AND available=1", (menu_id,)).fetchone()
     if not item:
         flash("Menu tidak tersedia.", "danger"); return redirect(url_for("index"))
-    qty = max(1, min(99, request.form.get("quantity", 1, type=int)))
+    qty = max(1, min(100, request.form.get("quantity", 1, type=int)))
     customization = request.form.get("customization", "").strip()[:250]
     cart = session.get("cart", {})
     key = str(menu_id)
     if key in cart and cart[key].get("customization", "") == customization:
-        cart[key]["quantity"] += qty
+        cart[key]["quantity"] = min(100, cart[key]["quantity"] + qty)
     else:
         if key in cart:
             key = f"{menu_id}_{len(cart)}"
@@ -247,7 +271,23 @@ def add_to_cart(menu_id):
 
 @app.route("/keranjang")
 def cart():
-    return render_template("cart.html", cart=session.get("cart", {}))
+    cart_data = session.get("cart", {})
+    if cart_data:
+        ids = list({item["menu_id"] for item in cart_data.values()})
+        placeholders = ",".join("?" for _ in ids)
+        current = get_db().execute(
+            f"SELECT id,name,price,image,available FROM menu WHERE id IN ({placeholders})", ids
+        ).fetchall()
+        by_id = {row["id"]: row for row in current}
+        for item in cart_data.values():
+            row = by_id.get(item["menu_id"])
+            if row:
+                item.update(name=row["name"], price=row["price"], image=row["image"], available=bool(row["available"]))
+            else:
+                item["available"] = False
+        session["cart"] = cart_data
+    return render_template("cart.html", cart=cart_data,
+                           can_checkout=all(x.get("available", False) for x in cart_data.values()))
 
 @app.post("/cart/update")
 def update_cart():
@@ -257,7 +297,7 @@ def update_cart():
         if qty is None or qty <= 0:
             cart_data.pop(key, None)
         else:
-            cart_data[key]["quantity"] = min(qty, 99)
+            cart_data[key]["quantity"] = min(qty, 100)
     session["cart"] = cart_data
     flash("Keranjang berhasil diperbarui.", "success")
     return redirect(url_for("cart"))
@@ -274,6 +314,23 @@ def checkout():
     cart_data = session.get("cart", {})
     if not cart_data:
         flash("Keranjang masih kosong.", "warning"); return redirect(url_for("index"))
+    db = get_db()
+    menu_ids = list({x["menu_id"] for x in cart_data.values()})
+    placeholders = ",".join("?" for _ in menu_ids)
+    current_rows = db.execute(
+        f"SELECT id,name,price,image,available FROM menu WHERE id IN ({placeholders})", menu_ids
+    ).fetchall()
+    current_by_id = {row["id"]: row for row in current_rows}
+    for item in cart_data.values():
+        row = current_by_id.get(item["menu_id"])
+        if row:
+            item.update(name=row["name"], price=row["price"], image=row["image"], available=bool(row["available"]))
+        else:
+            item["available"] = False
+    session["cart"] = cart_data
+    if any(not x.get("available", False) for x in cart_data.values()):
+        flash("Ada menu yang sudah habis atau tidak tersedia. Periksa kembali keranjang.", "warning")
+        return redirect(url_for("cart"))
     subtotal = sum(x["price"] * x["quantity"] for x in cart_data.values())
     payment_settings = get_payment_settings()
     payment_methods = available_payment_methods(payment_settings)
@@ -299,13 +356,8 @@ def checkout():
             for e in errors: flash(e, "danger")
             return render_template("checkout.html", cart=cart_data, subtotal=subtotal, form=request.form,
                                    payment_settings=payment_settings, payment_methods=payment_methods)
-        db = get_db()
-        ids = [x["menu_id"] for x in cart_data.values()]
-        placeholders = ",".join("?" for _ in ids)
-        available = db.execute(f"SELECT id,name,price FROM menu WHERE available=1 AND id IN ({placeholders})", ids).fetchall()
-        available_ids = {r["id"] for r in available}
-        if any(x["menu_id"] not in available_ids for x in cart_data.values()):
-            flash("Ada menu yang sudah tidak tersedia. Periksa kembali keranjang.", "danger")
+        if any(not x.get("available", False) for x in cart_data.values()):
+            flash("Ada menu yang sudah habis atau tidak tersedia. Hapus menu tersebut dari keranjang.", "danger")
             return redirect(url_for("cart"))
         code = "BH" + datetime.now().strftime("%y%m%d%H%M%S") + str(os.urandom(2).hex()).upper()
         now = datetime.now().isoformat(timespec="minutes")
@@ -488,19 +540,28 @@ def admin_menu():
         desc = request.form.get("description","").strip()
         price = request.form.get("price",0,type=int)
         category_id = request.form.get("category_id",type=int)
-        image = request.form.get("image", "").strip()[:500]
-        available = 1 if request.form.get("available") else 0
+        available = 1 if request.form.get("available") == "1" else 0
         menu_id = request.form.get("menu_id",type=int)
+        existing = db.execute("SELECT image FROM menu WHERE id=?", (menu_id,)).fetchone() if menu_id else None
+        image = existing["image"] if existing else ""
+        upload = request.files.get("image")
         if len(name) < 2 or price < 1:
             flash("Nama menu dan harga wajib diisi dengan benar.", "danger")
-        elif menu_id:
-            db.execute("UPDATE menu SET name=?,description=?,price=?,category_id=?,image=?,available=? WHERE id=?",
-                       (name,desc,price,category_id,image,available,menu_id))
-            db.commit(); flash("Menu berhasil diperbarui.", "success")
         else:
-            db.execute("INSERT INTO menu(name,description,price,category_id,image,available) VALUES(?,?,?,?,?,?)",
-                       (name,desc,price,category_id,image,available))
-            db.commit(); flash("Menu baru berhasil ditambahkan.", "success")
+            try:
+                if upload and upload.filename:
+                    image = "/menu-uploads/" + save_menu_image(upload)
+            except ValueError as error:
+                flash(str(error), "danger")
+                return redirect(url_for("admin_menu", edit=menu_id) if menu_id else url_for("admin_menu"))
+            if menu_id:
+                db.execute("UPDATE menu SET name=?,description=?,price=?,category_id=?,image=?,available=? WHERE id=?",
+                           (name,desc,price,category_id,image,available,menu_id))
+                db.commit(); flash("Menu berhasil diperbarui.", "success")
+            else:
+                db.execute("INSERT INTO menu(name,description,price,category_id,image,available) VALUES(?,?,?,?,?,?)",
+                           (name,desc,price,category_id,image,available))
+                db.commit(); flash("Menu baru berhasil ditambahkan.", "success")
         return redirect(url_for("admin_menu"))
     menus = db.execute("""SELECT menu.*,categories.name category_name FROM menu LEFT JOIN categories
                          ON categories.id=menu.category_id ORDER BY menu.id DESC""").fetchall()

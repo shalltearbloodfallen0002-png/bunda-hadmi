@@ -1,5 +1,31 @@
 {% extends "base.html" %}
-{% block title %}Keranjang — Hadmi’s Kitchen{% endblock %}
+{% block title %}Keranjang — Hadmi’s Kitchen<script>
+document.addEventListener("DOMContentLoaded", function () {
+    const rupiah = value => "Rp" + Math.round(value).toLocaleString("id-ID");
+    const inputs = document.querySelectorAll(".qty-input");
+    function updateTotals() {
+        let total = 0;
+        let count = 0;
+        inputs.forEach(input => {
+            const qty = Math.max(1, Math.min(100, parseInt(input.value, 10) || 1));
+            input.value = qty;
+            const price = Number(input.closest(".cart-item").querySelector(".line-total").dataset.price);
+            const line = qty * price;
+            total += line;
+            count += qty;
+            input.closest(".cart-item").querySelector(".line-total").textContent = rupiah(line);
+        });
+        const subtotal = document.getElementById("subtotal-total");
+        if (subtotal) subtotal.textContent = rupiah(total);
+        const totalLine = document.querySelector(".summary-line.total span:last-child");
+        if (totalLine) totalLine.textContent = rupiah(total);
+        const countLine = document.querySelector(".summary-line b");
+        if (countLine) countLine.textContent = count;
+    }
+    inputs.forEach(input => input.addEventListener("input", updateTotals));
+});
+</script>
+{% endblock %}
 
 {% block content %}
 <div class="page-head">
@@ -33,6 +59,9 @@
                                 {{ item.price|rupiah }} / item
                             </div>
 
+                            {% if not item.available %}
+                            <div style="color:#b45309;font-size:12px;font-weight:700;margin-top:4px">Stok habis — tidak bisa dipesan</div>
+                            {% endif %}
                             {% if item.customization %}
                             <small class="muted">
                                 Catatan: {{ item.customization }}
@@ -48,15 +77,15 @@
                                     class="qty-input"
                                     type="number"
                                     name="qty_{{ key }}"
-                                    min="0"
-                                    max="99"
+                                    min="1"
+                                    max="100"
                                     value="{{ item.quantity }}"
                                 >
                             </div>
                         </div>
 
                         <div style="text-align:right">
-                            <b>{{ (item.price*item.quantity)|rupiah }}</b>
+                            <b class="line-total" data-price="{{ item.price }}">{{ (item.price*item.quantity)|rupiah }}</b>
 
                             <button
                                 class="btn btn-small btn-danger"
@@ -103,14 +132,18 @@
 
                     <div class="summary-line total">
                         <span>Total sementara</span>
-                        <span>{{ ns.total|rupiah }}</span>
+                        <span id="subtotal-total">{{ ns.total|rupiah }}</span>
                     </div>
 
+                    {% if can_checkout %}
                     <a class="btn btn-primary"
                        style="width:100%;margin-top:15px"
                        href="{{ url_for('checkout') }}">
                         Lanjut pemesanan →
                     </a>
+                    {% else %}
+                    <button class="btn btn-primary" type="button" disabled style="width:100%;margin-top:15px;opacity:.55;cursor:not-allowed">Hapus menu habis untuk lanjut</button>
+                    {% endif %}
 
                     <p class="muted" style="font-size:11px">
                         Biaya pengantaran (jika ada) akan dikonfirmasi oleh admin.
